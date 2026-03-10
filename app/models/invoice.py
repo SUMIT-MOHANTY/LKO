@@ -1,0 +1,484 @@
+from datetime import datetime
+from sqlalchemy import Enum as SQLEnum
+from app import db
+
+class InvoiceStatus:
+    DRAFT = 'DRAFT'
+    SENT = 'SENT'
+    PAID = 'PAID'
+    OVERDUE = 'OVERDUE'
+
+class Invoice(db.Model):
+    __tablename__ = 'invoices'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    policy_id = db.Column(db.Integer, db.ForeignKey('policies.id'), nullable=False)
+    invoice_number = db.Column(db.String(20), unique=True, index=True, nullable=False)
+    amount_cents = db.Column(db.Integer, nullable=False)
+    currency = db.Column(db.String(3), default='USD', nullable=False)
+    due_date = db.Column(db.Date, nullable=False)
+    status = db.Column(SQLEnum(InvoiceStatus.DRAFT, InvoiceStatus.SENT, InvoiceStatus.PAID, InvoiceStatus.OVERDUE, name='invoice_status'), nullable=False)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
+    
+    policy = db.relationship('Policy', backref=db.backref('invoices', lazy=True))
+EOF
+
+# 2. EarnedPremiumAllocation model
+cat <<'EOF' > /workspace/app/models/earned_premium_allocation.py
+from datetime import datetime
+from app import db
+
+class EarnedPremiumAllocation(db.Model):
+    __tablename__ = 'earned_premium_allocations'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    invoice_id = db.Column(db.Integer, db.ForeignKey('invoices.id'), nullable=False)
+    policy_id = db.Column(db.Integer, db.ForeignKey('policies.id'), nullable=False)
+    earned_date = db.Column(db.Date, nullable=False)
+    amount_cents = db.Column(db.Integer, db.CheckConstraint('amount_cents > 0'), nullable=False)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
+    
+    invoice = db.relationship('Invoice', backref=db.backref('earned_premium_allocations', lazy=True))
+    policy = db.relationship('Policy', backref=db.backref('earned_premium_allocations', lazy=True))
+EOF
+
+# 3. PnL Ledger model
+cat <<'EOF' > /workspace/app/models/pnl_ledger.py
+from datetime import datetime
+from app import db
+
+class PnLLedger(db.Model):
+    __tablename__ = 'pnl_ledger'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    policy_id = db.Column(db.Integer, db.ForeignKey('policies.id'), nullable=False)
+    report_date = db.Column(db.Date, nullable=False)
+    revenue_cents = db.Column(db.Integer, default=0, nullable=False)
+    claim_expense_cents = db.Column(db.Integer, default=0, nullable=False)
+    operating_expense_cents = db.Column(db.Integer, default=0, nullable=False)
+    net_income_cents = db.Column(db.Integer, db.Computed('revenue_cents + claim_expense_cents + operating_expense_cents'), nullable=False)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
+    
+    policy = db.relationship('Policy', backref=db.backref('pnl_entries', lazy=True))
+EOF
+
+# 4. BalanceSheetLedger model
+cat <<'EOF' > /workspace/app/models/balance_sheet_ledger.py
+from datetime import datetime
+from app import db
+
+class BalanceSheetLedger(db.Model):
+    __tablename__ = 'balance_sheet_ledger'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    policy_id = db.Column(db.Integer, db.ForeignKey('policies.id'), nullable=False)
+    report_date = db.Column(db.Date, nullable=False)
+    cash_cents = db.Column(db.Integer, default=0, nullable=False)
+    premiums_receivable_cents = db.Column(db.Integer, default=0, nullable=False)
+    loss_reserve_cents = db.Column(db.Integer, default=0, nullable=False)
+    unearned_premium_reserve_cents = db.Column(db.Integer, default=0, nullable=False)
+    equity_cents = db.Column(db.Integer, default=0, nullable=False)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
+    
+    policy = db.relationship('Policy', backref=db.backref('balance_sheet_entries', lazy=True))
+EOF
+
+# 5. Invoices API Blueprint
+cat <<'EOF' > /workspace/app/api/invoices_bp.py
+from flask import Blueprint, request, jsonify
+from app import db
+from app.models.invoice import Invoice, InvoiceStatus
+from app.schemas.financial_schemas import InvoiceCreateSchema, InvoiceDetailSchema, InvoiceListQuerySchema, InvoiceListSchema
+from marshmallow import ValidationError
+
+invoices_bp = Blueprint('invoices', __name__, url_prefix='/api/v1')
+
+@invoices_bp.route('/invoices', methods=['POST'])
+def create_invoice():
+    try:
+        schema = InvoiceCreateSchema()
+        data = schema.load(request.json)
+    except ValidationError as err:
+        return jsonify({"error": err.messages}), 400
+    
+    invoice = Invoice(
+        policy_id=data['policy_id'],
+        invoice_number=data['invoice_number'],
+        amount_cents=data['amount_cents'],
+        currency=data['currency'],
+        due_date=data['due_date'],
+        status=data['status']
+    )
+    
+    db.session.add(invoice)
+    db.session.commit()
+    
+    return InvoiceDetailSchema().jsonify(invoice), 201
+
+@invoices_bp.route('/invoices', methods=['GET'])
+def list_invoices():
+    try:
+        schema = InvoiceListQuerySchema()
+        params = schema.load(request.args)
+    except ValidationError as err:
+        return jsonify({"error": err.messages}), 400
+    
+    query = Invoice.query
+    
+    if 'policy_id' in params:
+        query = query.filter_by(policy_id=params['policy_id'])
+    if 'status' in params:
+        query = query.filter_by(status=params['status'])
+    
+    invoices = query.all()
+    return InvoiceListSchema().jsonify({"invoices": invoices})
+EOF
+
+# 6. Allocations API Blueprint
+cat <<'EOF' > /workspace/app/api/allocations_bp.py
+from flask import Blueprint, request, jsonify
+from app import db
+from app.models.earned_premium_allocation import EarnedPremiumAllocation
+from app.schemas.financial_schemas import AllocationCreateSchema, AllocationDetailSchema
+from app.services.allocation_engine import allocate
+from marshmallow import ValidationError
+
+allocations_bp = Blueprint('allocations', __name__, url_prefix='/api/v1')
+
+@allocations_bp.route('/allocations', methods=['POST'])
+def create_allocation():
+    try:
+        schema = AllocationCreateSchema()
+        data = schema.load(request.json)
+    except ValidationError as err:
+        return jsonify({"error": err.messages}), 400
+    
+    allocation = EarnedPremiumAllocation(
+        invoice_id=data['invoice_id'],
+        policy_id=data['policy_id'],
+        earned_date=data['earned_date'],
+        amount_cents=data['amount_cents']
+    )
+    
+    db.session.add(allocation)
+    db.session.commit()
+    
+    return AllocationDetailSchema().jsonify(allocation), 201
+
+@allocations_bp.route('/allocations/auto/<int:invoice_id>', methods=['POST'])
+def auto_allocate_invoice(invoice_id):
+    allocations = allocate(invoice_id)
+    return jsonify({"allocations": [a.id for a in allocations]}), 201
+EOF
+
+# 7. Reports API Blueprint
+cat <<'EOF' > /workspace/app/api/reports_bp.py
+from flask import Blueprint, request, jsonify
+from app import db
+from app.models.pnl_ledger import PnLLedger
+from app.models.balance_sheet_ledger import BalanceSheetLedger
+from app.schemas.financial_schemas import PnLQuerySchema, PnLReportSchema, BalanceSheetQuerySchema, BalanceSheetReportSchema
+from marshmallow import ValidationError
+
+reports_bp = Blueprint('reports', __name__, url_prefix='/api/v1')
+
+@reports_bp.route('/pnl', methods=['GET'])
+def get_pnl_report():
+    try:
+        schema = PnLQuerySchema()
+        params = schema.load(request.args)
+    except ValidationError as err:
+        return jsonify({"error": err.messages}), 400
+    
+    query = PnLLedger.query
+    
+    if 'policy_id' in params:
+        query = query.filter_by(policy_id=params['policy_id'])
+    if 'report_date' in params:
+        query = query.filter_by(report_date=params['report_date'])
+    else:
+        # Default to latest report date
+        latest_date = db.session.query(db.func.max(PnLLedger.report_date)).scalar()
+        if latest_date:
+            query = query.filter_by(report_date=latest_date)
+    
+    pnl_entries = query.all()
+    return PnLReportSchema().jsonify({"pnl_entries": pnl_entries})
+
+@reports_bp.route('/balancesheet', methods=['GET'])
+def get_balance_sheet_report():
+    try:
+        schema = BalanceSheetQuerySchema()
+        params = schema.load(request.args)
+    except ValidationError as err:
+        return jsonify({"error": err.messages}), 400
+    
+    query = BalanceSheetLedger.query
+    
+    if 'policy_id' in params:
+        query = query.filter_by(policy_id=params['policy_id'])
+    if 'report_date' in params:
+        query = query.filter_by(report_date=params['report_date'])
+    else:
+        # Default to latest report date
+        latest_date = db.session.query(db.func.max(BalanceSheetLedger.report_date)).scalar()
+        if latest_date:
+            query = query.filter_by(report_date=latest_date)
+    
+    balance_sheet_entries = query.all()
+    return BalanceSheetReportSchema().jsonify({"balance_sheet_entries": balance_sheet_entries})
+EOF
+
+# 8. Allocation Engine Service
+cat <<'EOF' > /workspace/app/services/allocation_engine.py
+from typing import List
+from app import db
+from app.models.invoice import Invoice
+from app.models.earned_premium_allocation import EarnedPremiumAllocation
+from datetime import datetime
+
+def allocate(invoice_id: int) -> List[EarnedPremiumAllocation]:
+    """
+    Allocate earned premium for a given invoice.
+    
+    TODO: Move to Celery for async processing
+    """
+    invoice = Invoice.query.get_or_404(invoice_id)
+    
+    if invoice.status != 'PAID':
+        raise ValueError("Can only allocate for paid invoices")
+    
+    # Check if already allocated
+    existing_allocations = EarnedPremiumAllocation.query.filter_by(invoice_id=invoice_id).all()
+    if existing_allocations:
+        return existing_allocations
+    
+    # Create single allocation for now
+    allocation = EarnedPremiumAllocation(
+        invoice_id=invoice_id,
+        policy_id=invoice.policy_id,
+        earned_date=datetime.utcnow().date(),
+        amount_cents=invoice.amount_cents
+    )
+    
+    db.session.add(allocation)
+    db.session.commit()
+    
+    return [allocation]
+EOF
+
+# 9. Financial Schemas
+cat <<'EOF' > /workspace/app/schemas/financial_schemas.py
+from marshmallow import Schema, fields, validate, post_load
+from datetime import date
+from typing import List, Optional
+
+class InvoiceCreateSchema(Schema):
+    policy_id = fields.Int(required=True)
+    invoice_number = fields.Str(required=True, validate=validate.Length(max=20))
+    amount_cents = fields.Int(required=True, validate=validate.Range(min=0))
+    currency = fields.Str(validate=validate.Length(equal=3), missing='USD')
+    due_date = fields.Date(required=True)
+    status = fields.Str(
+        validate=validate.OneOf(['DRAFT', 'SENT', 'PAID', 'OVERDUE']),
+        missing='DRAFT'
+    )
+
+class InvoiceDetailSchema(Schema):
+    id = fields.Int()
+    policy_id = fields.Int()
+    invoice_number = fields.Str()
+    amount_cents = fields.Int()
+    currency = fields.Str()
+    due_date = fields.Date()
+    status = fields.Str()
+    created_at = fields.DateTime()
+    updated_at = fields.DateTime()
+
+class InvoiceListQuerySchema(Schema):
+    policy_id = fields.Int()
+    status = fields.Str(validate=validate.OneOf(['DRAFT', 'SENT', 'PAID', 'OVERDUE']))
+
+class InvoiceListSchema(Schema):
+    invoices = fields.Nested(InvoiceDetailSchema, many=True)
+
+class AllocationCreateSchema(Schema):
+    invoice_id = fields.Int(required=True)
+    policy_id = fields.Int(required=True)
+    earned_date = fields.Date(required=True)
+    amount_cents = fields.Int(required=True, validate=validate.Range(min=1))
+
+class AllocationDetailSchema(Schema):
+    id = fields.Int()
+    invoice_id = fields.Int()
+    policy_id = fields.Int()
+    earned_date = fields.Date()
+    amount_cents = fields.Int()
+    created_at = fields.DateTime()
+    updated_at = fields.DateTime()
+
+class PnLQuerySchema(Schema):
+    policy_id = fields.Int()
+    report_date = fields.Date()
+
+class PnLReportSchema(Schema):
+    pnl_entries = fields.Nested({
+        'id': fields.Int(),
+        'policy_id': fields.Int(),
+        'report_date': fields.Date(),
+        'revenue_cents': fields.Int(),
+        'claim_expense_cents': fields.Int(),
+        'operating_expense_cents': fields.Int(),
+        'net_income_cents': fields.Int()
+    }, many=True)
+
+class BalanceSheetQuerySchema(Schema):
+    policy_id = fields.Int()
+    report_date = fields.Date()
+
+class BalanceSheetReportSchema(Schema):
+    balance_sheet_entries = fields.Nested({
+        'id': fields.Int(),
+        'policy_id': fields.Int(),
+        'report_date': fields.Date(),
+        'cash_cents': fields.Int(),
+        'premiums_receivable_cents': fields.Int(),
+        'loss_reserve_cents': fields.Int(),
+        'unearned_premium_reserve_cents': fields.Int(),
+        'equity_cents': fields.Int()
+    }, many=True)
+EOF
+
+# 10. Update __init__.py to register blueprints
+cat <<'EOF' >> /workspace/app/__init__.py
+from app.api.invoices_bp import invoices_bp
+from app.api.allocations_bp import allocations_bp
+from app.api.reports_bp import reports_bp
+
+app.register_blueprint(invoices_bp)
+app.register_blueprint(allocations_bp)
+app.register_blueprint(reports_bp)
+EOF
+
+# 11. Update alembic env.py
+echo "from app.models.invoice import Invoice
+from app.models.earned_premium_allocation import EarnedPremiumAllocation
+from app.models.pnl_ledger import PnLLedger
+from app.models.balance_sheet_ledger import BalanceSheetLedger" >> /workspace/alembic/env.py
+
+# 12. Tests for Invoices
+cat <<'EOF' > /workspace/tests/test_invoices.py
+import pytest
+from app import create_app, db
+from app.models.invoice import Invoice, InvoiceStatus
+from datetime import date
+
+@pytest.fixture
+def client():
+    app = create_app()
+    app.config['TESTING'] = True
+    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
+    
+    with app.test_client() as client:
+        with app.app_context():
+            db.create_all()
+            yield client
+            db.drop_all()
+
+def test_create_invoice(client):
+    invoice_data = {
+        'policy_id': 1,
+        'invoice_number': 'INV-001',
+        'amount_cents': 10000,
+        'currency': 'USD',
+        'due_date': str(date.today()),
+        'status': 'DRAFT'
+    }
+    
+    response = client.post('/api/v1/invoices', json=invoice_data)
+    assert response.status_code == 201
+    assert response.json['invoice_number'] == 'INV-001'
+
+def test_list_invoices(client):
+    # Create test invoice
+    invoice = Invoice(
+        policy_id=1,
+        invoice_number='INV-001',
+        amount_cents=10000,
+        currency='USD',
+        due_date=date.today(),
+        status=InvoiceStatus.DRAFT
+    )
+    db.session.add(invoice)
+    db.session.commit()
+    
+    response = client.get('/api/v1/invoices')
+    assert response.status_code == 200
+    assert len(response.json['invoices']) == 1
+EOF
+
+# 13. Tests for Allocations
+cat <<'EOF' > /workspace/tests/test_allocations.py
+import pytest
+from app import create_app, db
+from app.models.earned_premium_allocation import EarnedPremiumAllocation
+from app.models.invoice import Invoice, InvoiceStatus
+
+@pytest.fixture
+def client():
+    app = create_app()
+    app.config['TESTING'] = True
+    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
+    
+    with app.test_client() as client:
+        with app.app_context():
+            db.create_all()
+            yield client
+            db.drop_all()
+
+def test_create_allocation(client):
+    allocation_data = {
+        'invoice_id': 1,
+        'policy_id': 1,
+        'earned_date': '2024-01-01',
+        'amount_cents': 5000
+    }
+    
+    response = client.post('/api/v1/allocations', json=allocation_data)
+    assert response.status_code == 201
+    assert response.json['amount_cents'] == 5000
+EOF
+
+# 14. Tests for Reports
+cat <<'EOF' > /workspace/tests/test_reports.py
+import pytest
+from app import create_app, db
+from datetime import date
+
+@pytest.fixture
+def client():
+    app = create_app()
+    app.config['TESTING'] = True
+    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
+    
+    with app.test_client() as client:
+        with app.app_context():
+            db.create_all()
+            yield client
+            db.drop_all()
+
+def test_get_pnl_report(client):
+    response = client.get('/api/v1/pnl')
+    assert response.status_code == 200
+
+def test_get_balance_sheet_report(client):
+    response = client.get('/api/v1/balancesheet')
+    assert response.status_code == 200
+EOF
+
+# 15. Update requirements.txt
+echo "marshmallow-dataclass>=8.5.0" >> /workspace/requirements.txt
