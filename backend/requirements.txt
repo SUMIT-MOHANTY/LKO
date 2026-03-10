@@ -1,0 +1,374 @@
+Django==4.2.7
+djangorestframework==3.14.0
+djangorestframework-simplejwt==5.3.0
+django-cors-headers==4.3.1
+gunicorn==21.2.0
+psycopg2-binary==2.9.9
+redis==5.0.1
+celery==5.3.4
+minio==7.2.0
+python-dotenv==1.0.0
+EOF
+
+# Create Django settings
+echo "[FIX 4] Django settings.py"
+cat <<'EOF' > backend/settings.py
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
+
+SECRET_KEY = os.getenv('SECRET_KEY', 'dev-key-change-in-production')
+DEBUG = os.getenv('DEBUG', 'True').lower() == 'true'
+ALLOWED_HOSTS = ['*']
+
+INSTALLED_APPS = [
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'django.contrib.contenttypes',
+    'django.contrib.sessions',
+    'django.contrib.messages',
+    'django.contrib.staticfiles',
+    'rest_framework',
+    'rest_framework_simplejwt',
+    'corsheaders',
+    'accounts',
+    'captives',
+    'policies',
+    'claims',
+    'financials',
+    'reports',
+]
+
+MIDDLEWARE = [
+    'corsheaders.middleware.CorsMiddleware',
+    'django.middleware.security.SecurityMiddleware',
+    'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.middleware.common.CommonMiddleware',
+    'django.middleware.csrf.CsrfViewMiddleware',
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'django.contrib.messages.middleware.MessageMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+]
+
+ROOT_URLCONF = 'urls'
+WSGI_APPLICATION = 'wsgi.application'
+
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': os.getenv('DB_NAME', 'captive_db'),
+        'USER': os.getenv('DB_USER', 'postgres'),
+        'PASSWORD': os.getenv('DB_PASSWORD', 'postgres'),
+        'HOST': os.getenv('DB_HOST', 'db'),
+        'PORT': os.getenv('DB_PORT', '5432'),
+    }
+}
+if os.getenv('USE_SQLITE'):
+    DATABASES['default'] = {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
+    }
+
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        'rest_framework_simplejwt.authentication.JWTAuthentication',
+    ],
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.IsAuthenticated',
+    ],
+}
+
+CELERY_BROKER_URL = os.getenv('REDIS_URL', 'redis://redis:6379/0')
+CORS_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+]
+
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+EOF
+
+# Create contact models
+echo "[FIX 5] Contact models with M2M reverse lookup"
+cat <<'EOF' | cat - > backend/accounts/models.py
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+class User(AbstractUser):
+    email = models.EmailField(unique=True)
+
+class Contact(models.Model):
+    CONTACT_TYPES = [
+        ('shareholder', 'Shareholder'),
+        ('director', 'Director'),
+        ('broker', 'Broker'),
+        ('insured', 'Insured Entity'),
+    ]
+    contact_type = models.CharField(max_length=20, choices=CONTACT_TYPES)
+    name = models.CharField(max_length=255)
+    email = models.EmailField()
+    phone = models.CharField(max_length=50, blank=True)
+    address = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.name} ({self.contact_type})"
+
+class CaptiveEntity(models.Model):
+    name = models.CharField(max_length=255)
+    incorporation_date = models.DateField()
+    domicile = models.CharField(max_length=100)
+    contacts = models.ManyToManyField(Contact, through='ContactAssignment', related_name='captives')
+
+    def __str__(self):
+        return self.name
+
+class ContactAssignment(models.Model):
+    captive = models.ForeignKey(CaptiveEntity, on_delete=models.CASCADE)
+    contact = models.ForeignKey(Contact, on_delete=models.CASCADE)
+    role = models.CharField(max_length=100)
+    assigned_date = models.DateField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ['captive', 'contact', 'role']
+EOF
+
+# Create governance templates
+echo "[FIX 6] Governance document templates endpoint"
+cat <<'EOF' | cat - > backend/captives/views.py
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status
+
+class GovernanceTemplateView(APIView):
+    def get(self, request, template_type):
+        templates = {
+            'agreement': {
+                'title': 'Shareholder Agreement Template',
+                'sections': ['parties', 'capital_structure', 'governance', 'transfer_restrictions']
+            },
+            'articles': {
+                'title': 'Articles of Association Template',
+                'sections': ['name_purpose', 'registered_office', 'shareholder_rights', 'board_powers']
+            },
+            'bylaws': {
+                'title': 'Corporate Bylaws Template',
+                'sections': ['meetings', 'directors', 'officers', 'amendments']
+            }
+        }
+        
+        if template_type not in templates:
+            return Response({'error': 'Template not found'}, status=status.HTTP_404_NOT_FOUND)
+            
+        return Response({
+            'template': templates[template_type],
+            'placeholders': {
+                'company_name': '[COMPANY_NAME]',
+                'incorporation_date': '[INCORPORATION_DATE]',
+                'shareholder_name': '[SHAREHOLDER_NAME]',
+                'capital_amount': '[CAPITAL_AMOUNT]'
+            }
+        })
+EOF
+
+# Create frontend auth provider
+echo "[FIX 7] Auth provider with TypeScript"
+cat <<'EOF' | cat - > frontend/src/features/auth/AuthProvider.tsx
+import React, { createContext, useContext, useState, useEffect } from 'react';
+
+interface AuthContextType {
+  token: string | null;
+  login: (token: string) => void;
+  logout: () => void;
+}
+
+const AuthContext = createContext<AuthContextType | undefined>(undefined);
+
+export const useAuth = () => {
+  const context = useContext(AuthContext);
+  if (context === undefined) {
+    throw new Error('useAuth must be used within AuthProvider');
+  }
+  return context;
+};
+
+export const AuthProvider: React.FC<{children: React.ReactNode}> = ({ children }) => {
+  const [token, setToken] = useState<string | null>(() => {
+    return localStorage.getItem('token');
+  });
+
+  const login = (newToken: string) => {
+    localStorage.setItem('token', newToken);
+    setToken(newToken);
+  };
+
+  const logout = () => {
+    localStorage.removeItem('token');
+    setToken(null);
+  };
+
+  return (
+    <AuthContext.Provider value={{ token, login, logout }}>
+      {children}
+    </AuthContext.Provider>
+  );
+};
+EOF
+
+# Create API service
+echo "[FIX 8] API service for captive management"
+cat <<'EOF' | cat - > frontend/src/services/api.ts
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000/api/v1';
+
+export class ApiService {
+  private getHeaders() {
+    const token = localStorage.getItem('token');
+    return {
+      'Content-Type': 'application/json',
+      ...(token && { Authorization: `Bearer ${token}` }),
+    };
+  }
+
+  async getCaptives() {
+    const response = await fetch(`${API_BASE}/captives/`, {
+      headers: this.getHeaders(),
+    });
+    return response.json();
+  }
+
+  async getContactByCaptive(captiveId: string) {
+    const response = await fetch(`${API_BASE}/captives/${captiveId}/contacts/`, {
+      headers: this.getHeaders(),
+    });
+    return response.json();
+  }
+
+  async createContact(contactData: any) {
+    const response = await fetch(`${API_BASE}/contacts/`, {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify(contactData),
+    });
+    return response.json();
+  }
+
+  async getGovernanceTemplate(type: string) {
+    const response = await fetch(`${API_BASE}/templates/governance/${type}/`, {
+      headers: this.getHeaders(),
+    });
+    return response.json();
+  }
+}
+
+export const api = new ApiService();
+EOF
+
+# Create package.json for frontend
+echo "[FIX 9] Frontend package.json"
+cat <<'EOF' | cat - > frontend/package.json
+{
+  "name": "captive-management-frontend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.8.1",
+    "axios": "^1.6.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.2.43",
+    "@types/react-dom": "^18.2.17",
+    "@vitejs/plugin-react": "^4.2.1",
+    "typescript": "^5.2.2",
+    "vite": "^5.0.8"
+  }
+}
+EOF
+
+# Create Docker Compose
+echo "[FIX 10] Docker Compose services"
+cat <<'EOF' | cat - > docker-compose.yml
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: captive_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    depends_on:
+      - db
+      - redis
+    environment:
+      - DB_HOST=db
+      - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - ./backend:/app
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: minio/minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+
+volumes:
+  postgres_data:
+  minio_data:
+EOF
+
+# Validate fixes
+echo "[CHECK] Validating backend files"
+ls backend/requirements.txt > /dev/null && echo "[CHECK] PASS requirements.txt" || echo "[CHECK] FAIL requirements.txt"
+ls backend/settings.py > /dev/null && echo "[CHECK] PASS settings.py" || echo "[CHECK] FAIL settings.py"
+ls backend/accounts/models.py > /dev/null && echo "[CHECK] PASS models.py" || echo "[CHECK] FAIL models.py"
+
+echo "[CHECK] Validating frontend files"
+ls frontend/src/features/auth/AuthProvider.tsx > /dev/null && echo "[CHECK] PASS AuthProvider.tsx" || echo "[CHECK] FAIL AuthProvider.tsx"
+ls frontend/src/services/api.ts > /dev/null && echo "[CHECK] PASS api.ts" || echo "[CHECK] FAIL api.ts"
+ls frontend/package.json > /dev/null && echo "[CHECK] PASS package.json" || echo "[CHECK] FAIL package.json"
+
+echo "=== FIX SUMMARY ==="
+echo "Fixed: shell compatibility issues"
+echo "Created: backend requirements and Django settings"
+echo "Created: Contact models with reverse M2M lookup"
+echo "Created: Governance template endpoint"
+echo "Created: React auth provider and API service"
+echo "Created: Docker Compose with all services"
