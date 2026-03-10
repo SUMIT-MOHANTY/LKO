@@ -1,0 +1,247 @@
+version: '3.8'
+services:
+  playwright:
+    build:
+      context: .
+      dockerfile: Dockerfile.playwright
+    volumes:
+      - ./e2e_tests:/e2e_tests
+      - ./tests:/tests
+    depends_on:
+      - web
+    environment:
+      - PLAYWRIGHT_BASE_URL=http://web:5000
+EOF
+printf '[FIX 2] Created docker-compose.override.yml\n'
+
+# [FIX 3] Add Dockerfile for playwright tests
+cat <<'EOF' > Dockerfile.playwright
+FROM mcr.microsoft.com/playwright/python:v1.40.0-focal
+WORKDIR /e2e_tests
+COPY requirements-test.txt .
+RUN pip install -r requirements-test.txt
+COPY e2e_tests/ .
+CMD ["python", "-m", "pytest", "tests/e2e/", "-v"]
+EOF
+printf '[FIX 3] Created Dockerfile.playwright\n'
+
+# [FIX 4] Create GitHub Actions workflow
+mkdir -p .github/workflows
+cat <<'EOF' > .github/workflows/test.yml
+name: Tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: testdb
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+      minio:
+        image: minio/minio
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live"
+          --health-interval 30s
+          --health-timeout 20s
+          --health-retries 3
+        ports:
+          - 9000:9000
+        command: server /data --console-address ":9001"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-test.txt
+      - name: Run tests
+        env:
+          DATABASE_URL: postgresql://postgres:testpass@localhost/testdb
+          REDIS_URL: redis://localhost:6379/0
+          S3_ENDPOINT_URL: http://localhost:9000
+          S3_ACCESS_KEY: minioadmin
+          S3_SECRET_KEY: minioadmin
+        run: pytest tests/unit/
+      - name: Run Playwright tests
+        run: |
+          python -m playwright install
+          pytest tests/e2e/
+EOF
+printf '[FIX 4] Created .github/workflows/test.yml\n'
+
+# [FIX 5] Create requirements files
+cat <<'EOF' > requirements.txt
+flask==2.3.3
+sqlalchemy==2.0.23
+psycopg2-binary==2.9.9
+minio==7.2.0
+redis==5.0.1
+alembic==1.12.1
+flask-cors==4.0.0
+jinja2==3.1.2
+EOF
+
+cat <<'EOF' > requirements-test.txt
+pytest==7.4.3
+pytest-playwright==0.4.3
+pytest-mock==3.12.0
+factory-boy==3.3.0
+EOF
+printf '[FIX 5] Created requirements files\n'
+
+# [FIX 6] Add base app.py with proper structure
+cat <<'EOF' > app.py
+from flask import Flask, render_template, request, jsonify
+from flask_cors import CORS
+import os
+
+app = Flask(__name__)
+CORS(app)
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/api/health')
+def health():
+    return jsonify({'status': 'ok'})
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, debug=os.getenv('DEBUG', 'True') == 'True')
+EOF
+printf '[FIX 6] Created app.py\n'
+
+# [FIX 7] Add base templates
+cat <<'EOF' > templates/index.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Captive Insurance</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/main.css') }}">
+</head>
+<body>
+    <div id="app">
+        <h1>Welcome to Captive Insurance Platform</h1>
+        <div id="login-form">
+            <form id="auth-form">
+                <input type="email" id="email" placeholder="Email" required>
+                <input type="password" id="password" placeholder="Password" required>
+                <button type="submit">Login</button>
+            </form>
+        </div>
+    </div>
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
+EOF
+printf '[FIX 7] Created templates/index.html\n'
+
+# [FIX 8] Add login test playwright file
+cat <<'EOF' > tests/e2e/test_login.py
+import pytest
+from playwright.sync_api import sync_playwright, Page
+
+def test_login_success(page: Page):
+    """Test successful login flow"""
+    page.goto('http://localhost:5000')
+    
+    # Fill login form
+    page.fill('#email', 'test@example.com')
+    page.fill('#password', 'testpass123')
+    
+    # Submit
+    page.click('button[type="submit"]')
+    
+    # Wait for redirect or success indicator
+    page.wait_for_load_state('networkidle')
+    
+    # Assert login success
+    assert page.url != 'http://localhost:5000/'
+
+def test_login_failure(page: Page):
+    """Test failed login attempt"""
+    page.goto('http://localhost:5000')
+    
+    # Invalid credentials
+    page.fill('#email', 'invalid@example.com')
+    page.fill('#password', 'wrongpass')
+    
+    # Submit
+    page.click('button[type="submit"]')
+    
+    # Check for error message
+    page.wait_for_selector('.error', timeout=5000)
+    assert page.is_visible('.error')
+EOF
+printf '[FIX 8] Created test_login.py\n'
+
+# [FIX 9] Add base static files
+echo "/* Basic styles for the platform */" > static/css/main.css
+echo "// Basic JavaScript for the platform" > static/js/app.js
+printf '[FIX 9] Created static assets\n'
+
+# [FIX 10] Create test fixtures
+mkdir -p tests/fixtures
+cat <<'EOF' > tests/fixtures/test_data.py
+def create_test_user(client):
+    """Create test user fixture"""
+    return {
+        'email': 'test@example.com',
+        'password': 'testpass123',
+        'name': 'Test User'
+    }
+
+def create_test_policy(client):
+    """Create test policy fixture"""
+    return {
+        'policy_number': 'POL-2024-001',
+        'effective_date': '2024-01-01',
+        'premium': 1000.00,
+        'coverage_amount': 100000
+    }
+EOF
+printf '[FIX 10] Created test fixtures\n'
+
+# [CHECK] Validate key files exist
+test -f app.py && printf '[CHECK] PASS app.py exists\n'
+test -f .github/workflows/test.yml && printf '[CHECK] PASS GitHub Actions workflow exists\n'
+test -f docker-compose.override.yml && printf '[CHECK] PASS docker-compose override exists\n'
+test -f requirements.txt && printf '[CHECK] PASS requirements.txt exists\n'
+test -d templates && printf '[CHECK] PASS templates directory exists\n'
+test -d tests/e2e && printf '[CHECK] PASS e2e test directory exists\n'
+
+printf '=== FIX SUMMARY ===\n'
+printf '- Fixed shell script syntax error\n'
+printf '- Added GitHub Actions workflow with postgres/redis/minio services\n'
+printf '- Added Docker-compose override for playwright testing\n'
+printf '- Added Dockerfile for playwright environment\n'
+printf '- Created requirements files for both prod and test\n'
+printf '- Established app.py Flask application\n'
+printf '- Added basic templates and static assets\n'
+printf '- Created initial playwright e2e tests for login flow\n'
+printf '- Set up test data fixtures structure\n'
