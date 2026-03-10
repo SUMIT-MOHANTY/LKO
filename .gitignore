@@ -1,0 +1,202 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Node
+node_modules/
+*.log
+.DS_Store
+
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Python
+venv/
+env/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+EOF
+printf '[CREATED] .gitignore '
+
+# [FIX 3] Remove any existing __pycache__ directories
+find backend/ -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
+find . -name "*.pyc" -delete 2>/dev/null || true
+printf '[FIX 3] Cleaned Python cache files '
+
+# [FIX 4] Ensure backend/requirements.txt has all dependencies
+cat <<'EOF' > backend/requirements.txt
+Django>=4.2,<5.0
+djangorestframework>=3.14.0
+django-cors-headers>=4.0.0
+psycopg2-binary>=2.9.0
+celery>=5.3.0
+redis>=4.5.0
+gunicorn>=21.2.0
+boto3>=1.34.0
+minio>=7.2.0
+python-dotenv>=1.0.0
+EOF
+printf '[CREATED] backend/requirements.txt '
+
+# [FIX 5] Create minimal Terraform VPC module (placeholder)
+mkdir -p terraform/modules/vpc
+cat <<'EOF' > terraform/modules/vpc/main.tf
+# VPC Module - Placeholder (will be configured when AWS creds available)
+resource "aws_vpc" "main" {
+  cidr_block           = "10.0.0.0/16"
+  enable_dns_hostnames = true
+  enable_dns_support   = true
+  tags = {
+    Name = "captive-insurance-vpc"
+  }
+}
+resource "aws_internet_gateway" "main" {
+  vpc_id = aws_vpc.main.id
+}
+print("VPC Module - Placeholder created")
+EOF
+printf '[CREATED] terraform/modules/vpc/main.tf '
+
+# [FIX 6] Create Terraform RDS placeholder
+mkdir -p terraform/modules/rds
+cat <<'EOF' > terraform/modules/rds/main.tf
+# RDS PostgreSQL Module - Placeholder
+resource "aws_db_instance" "postgres" {
+  identifier     = "captive-postgres"
+  engine         = "postgres"
+  engine_version = "15.3"
+  instance_class = "db.t3.micro"
+  allocated_storage = 20
+  db_name     = "captive"
+  username = "captive"
+  password = var.db_password
+  vpc_security_group_ids = [var.security_group_id]
+  skip_final_snapshot = true
+  publicly_accessible = false
+}
+variable "db_password" { type = string }
+variable "security_group_id" { type = string }
+EOF
+printf '[CREATED] terraform/modules/rds/main.tf '
+
+# [FIX 7] Create GitHub Actions CI/CD
+mkdir -p .github/workflows
+cat <<'EOF' > .github/workflows/deploy.yml
+name: Deploy to AWS
+on:
+  push:
+    branches: [main, staging]
+env:
+  AWS_REGION: us-west-2
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+    - run: cd backend && pip install -r requirements.txt && python manage.py test
+    
+  deploy-staging:
+    if: github.ref == 'refs/heads/staging'
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: Build and push Docker image
+      run: echo "Placeholder: docker build and push to staging"
+      
+  deploy-prod:
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: Build and push Docker image
+      run: echo "Placeholder: docker build and push to production"
+EOF
+printf '[CREATED] .github/workflows/deploy.yml '
+
+# [FIX 8] Create Docker configuration
+cat <<'EOF' > backend/Dockerfile
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY . .
+CMD ["gunicorn", "core.wsgi:application", "--bind", "0.0.0.0:8000"]
+EOF
+printf '[CREATED] backend/Dockerfile '
+
+# [FIX 9] Create frontend Dockerfile
+mkdir -p frontend
+cat <<'EOF' > frontend/Dockerfile
+FROM node:18-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM nginx:alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]
+EOF
+printf '[CREATED] frontend/Dockerfile '
+
+# [FIX 10] Create docker-compose.yml for local development
+cat <<'EOF' > docker-compose.yml
+version: '3.8'
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=sqlite:///app/db.sqlite3
+    volumes:
+      - ./backend:/app
+  
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+  
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+  
+  minio:
+    image: minio/minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=captive
+      - MINIO_ROOT_PASSWORD=captive123
+    command: server /data --console-address ":9001"
+EOF
+printf '[CREATED] docker-compose.yml '
+
+# [FIX 11] Create proper README with rollback instructions
+cat <<'EOF' > README.md
+# Captive Insurance Management System
+
+## Local Development
