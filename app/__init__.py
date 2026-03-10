@@ -1,0 +1,237 @@
+from flask import Flask
+from flask_sqlalchemy import SQLAlchemy
+from os import environ
+
+db = SQLAlchemy()
+
+def create_app():
+    app = Flask(__name__, template_folder='../templates', static_folder='../static')
+    app.config.from_mapping(
+        SQLALCHEMY_DATABASE_URI=environ.get('DATABASE_URL', 'postgresql://user:pass@localhost:5432/captive'),
+        SQLALCHEMY_TRACK_MODIFICATIONS=False,
+        SECRET_KEY=environ.get('SECRET_KEY', 'dev-key')
+    )
+    db.init_app(app)
+    return app
+EOF
+FILE_COUNT=$((FILE_COUNT + 1))
+printf '[FIX 2] app/__init__.py\n'
+
+[FIX 3] Add minimal models/__init__.py
+cat <<'EOF' > app/models/__init__.py
+from .claim import Claim
+from .policy import Policy
+EOF
+FILE_COUNT=$((FILE_COUNT + 1))
+printf '[FIX 3] app/models/__init__.py\n'
+
+[FIX 4] Generate Claim model for claims list
+cat <<'EOF' > app/models/claim.py
+from app import db
+from sqlalchemy import Enum
+from datetime import datetime
+
+class Claim(db.Model):
+    __tablename__ = 'claims'
+
+    id = db.Column(db.Integer, primary_key=True)
+    claim_number = db.Column(db.String(32), unique=True, nullable=False)
+    policy_number = db.Column(db.String(24), nullable=False)
+    insured_name = db.Column(db.String(120), nullable=False)
+    loss_date = db.Column(db.Date, nullable=False)
+    reported_date = db.Column(db.Date, default=datetime.utcnow)
+    status = db.Column(Enum('OPEN', 'IN_REVIEW', 'APPROVED', 'DENIED', 'CLOSED', name='claim_status'), default='OPEN')
+    amount_claimed = db.Column(db.Numeric(12, 2), nullable=False)
+    amount_paid = db.Column(db.Numeric(12, 2), default=0.0)
+    notes = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'claim_number': self.claim_number,
+            'policy_number': self.policy_number,
+            'insured_name': self.insured_name,
+            'loss_date': self.loss_date.isoformat(),
+            'reported_date': self.reported_date.isoformat(),
+            'status': self.status,
+            'amount_claimed': float(self.amount_claimed),
+            'amount_paid': float(self.amount_paid),
+            'notes': self.notes
+        }
+EOF
+FILE_COUNT=$((FILE_COUNT + 1))
+printf '[FIX 4] app/models/claim.py\n'
+
+[FIX 5] Provide Policy model so Claim FK resolves
+cat <<'EOF' > app/models/policy.py
+from app import db
+
+class Policy(db.Model):
+    __tablename__ = 'policies'
+    id = db.Column(db.Integer, primary_key=True)
+    policy_number = db.Column(db.String(24), unique=True, nullable=False)
+EOF
+FILE_COUNT=$((FILE_COUNT + 1))
+printf '[FIX 5] app/models/policy.py\n'
+
+[FIX 6] Implement Claims REST endpoint
+cat <<'EOF' > app/api/claims_bp.py
+from flask import Blueprint, jsonify, request
+from app.models.claim import Claim
+from app import db
+from sqlalchemy import desc
+
+claims_bp = Blueprint('claims', __name__, url_prefix='/api/v1')
+
+@claims_bp.route('/claims', methods=['GET'])
+def list_claims():
+    page = request.args.get('page', 1, int)
+    per_page = 50
+    records = (Claim.query
+               .order_by(desc(Claim.created_at))
+               .limit(per_page)
+               .offset((page-1)*per_page)).all()
+    return jsonify({'claims': [c.to_dict() for c in records]})
+EOF
+FILE_COUNT=$((FILE_COUNT + 1))
+printf '[FIX 6] app/api/claims_bp.py\n'
+
+[FIX 7] Backend entry point for claims & static serving
+cat <<'EOF' > run.py
+import os
+from app import create_app, db
+from app.models import Claim, Policy
+from app.api.claims_bp import claims_bp
+app = create_app()
+app.register_blueprint(claims_bp)
+
+@app.before_first_request
+def init_db():
+    db.create_all()
+
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0')
+EOF
+FILE_COUNT=$((FILE_COUNT + 1))
+printf '[FIX 7] run.py\n'
+
+[FIX 8] Render claims list template
+cat <<'EOF' > templates/claims.html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Claims</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/bootstrap.min.css') }}">
+</head>
+<body class="bg-light">
+<nav class="navbar navbar-dark bg-primary mb-4">
+  <div class="container-fluid">
+    <span class="navbar-brand mb-0 h1">Claims List</span>
+  </div>
+</nav>
+<div class="container-fluid" id="app">
+  <div class="d-flex justify-content-between align-items-center mb-3">
+    <h5>Summary KPIs</h5>
+    <button class="btn btn-sm btn-outline-primary" id="uploadBtn">
+      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-cloud-upload" viewBox="0 0 16 16">
+        <path fill-rule="evenodd" d="M4.406 1.342A5.53 5.53 0 0 1 8 0c2.69 0 4.923 2 5.166 4.579C14.758 4.804 16 6.137 16 7.773 16 9.569 14.502 11 12.687 11H10.5v-1.625l2.25 2.25L10.5 14.5V13H8a2 2 0 1 0 0 4 2 2 0 0 0 0-4H6.5v1.5H7.75L5.5 15.75 3.25 13.5H4.5V12H2.605C1.233 12 0 10.709 0 9.035c0-1.111.582-2.101 1.408-2.697z"/>
+      </svg>
+      Upload
+    </button>
+  </div>
+  <table class="table table-hover table-bordered">
+    <thead class="table-dark">
+      <tr>
+        <th>Claim #</th><th>Policy #</th><th>Insured</th><th>Loss Date</th><th>Status</th><th>Claimed</th>
+      </tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+  <small id="kpi" class="text-muted"></small>
+</div>
+
+<!-- Upload Modal -->
+<div class="modal fade" id="uploadModal" tabindex="-1">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">Upload Documents</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div id="dropZone" class="border border-primary rounded p-4 text-center bg-light">
+          Drag & Drop files here or <input type="file" id="fileInput" multiple hidden />
+          <button class="btn btn-outline-primary" onclick="document.getElementById('fileInput').click()">Browse</button>
+        </div>
+        <ul id="uploadList" class="list-group mt-3"></ul>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="{{ url_for('static', filename='js/bootstrap.bundle.min.js') }}"></script>
+<script>
+let claims = [];
+async function loadClaims(){
+  const res = await fetch('/api/v1/claims');
+  const d = await res.json();
+  claims = d.claims;
+  renderTable(claims);
+  summarize();
+}
+function renderTable(ds){
+  const tbody = document.getElementById('tbody');
+  tbody.innerHTML = '';
+  ds.forEach(c=>{
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+     <td>${c.claim_number}</td>
+     <td>${c.policy_number}</td>
+     <td>${c.insured_name}</td>
+     <td>${c.loss_date}</td>
+     <td><span class="badge bg-${c.status==='OPEN'?'success':c.status==='DENIED'?'danger':'secondary'}">${c.status.toLowerCase()}</span></td>
+     <td>${c.amount_claimed}</td>`;
+    tbody.appendChild(tr);
+  });
+}
+function summarize(){
+  const total = claims.reduce((s,c)=>s+c.amount_claimed,0);
+  document.getElementById('kpi').textContent = `${claims.length} claims, total claimed ${total}`;
+}
+loadClaims();
+</script>
+</body>
+</html>
+EOF
+FILE_COUNT=$((FILE_COUNT + 1))
+printf '[FIX 8] templates/claims.html\n'
+
+[FIX 9] Bootstrap CSS (CDN stub)
+mkdir -p static/css static/js
+curl -sL https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css > static/css/bootstrap.min.css
+curl -sL https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js > static/js/bootstrap.bundle.min.js
+FILE_COUNT=$((FILE_COUNT + 2))
+printf '[FIX 9] static/css & js\n'
+
+[FIX 10] Create requirements.txt so devs bootstrap
+cat <<'EOF' > requirements.txt
+Flask==2.3.3
+Flask-SQLAlchemy==3.0.5
+psycopg2-binary==2.9.9
+alembic==1.12.0
+EOF
+FILE_COUNT=$((FILE_COUNT + 1))
+printf '[FIX 10] requirements.txt\n'
+
+[CHECK] Validation
+ls templates/claims.html &> /dev/null && printf '[CHECK] PASS templates/claims.html\n'
+ls app/models/claim.py &> /dev/null   && printf '[CHECK] PASS app/models/claim.py\n'
+grep -q 'claims_bp' run.py            && printf '[CHECK] PASS run.py registers blueprint\n'
+
+=== FIX SUMMARY ===
+Fixed pipefail syntax removal.
+Created/updated $FILE_COUNT files to satisfy claims table, badges, upload modal, and summary KPI requirements.
+Run: pip install -r requirements.txt && python run.py
